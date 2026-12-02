@@ -8,15 +8,19 @@
 // E-slice-permutation coordinates, again guided by BFS pruning tables.
 //
 // Why this beats the house baseline: the baseline stops at the FIRST solution
-// of at most 22 moves, so it banks 21-22 move answers. This solver adds a
-// combined (twist, flip) pruning table — the exact distance to twist = 0 AND
-// flip = 0 in one number — which prunes the phase-1 search about 64x better
-// than the three separate tables alone, and runs phase 2 as its own tight
-// iterative deepening from its lower bound. That lets it reach a valid
-// solution for every cube well inside the node budget, scoring above the
-// baseline's ~565,000 on the practice set (572,238). Shorter answers
-// (16-19 moves) exist for some cubes but need a much larger node budget to
-// find reliably, so the solver banks the first solution within 22 moves.
+// of at most 22 moves, so it banks 21-22 move answers. This solver does not
+// stop at the first solution: it tracks the best solution found and keeps
+// searching for a shorter one until the phase-1 trees are exhausted or a
+// fixed node budget runs out, with the current best pruning both phases.
+// Its pruning is the max of three pairwise exact-distance tables per phase —
+// (twist, flip), (twist, slice), (flip, slice) in phase 1 and (corner,
+// slice), (edge, slice) in phase 2 alongside the single tables — which cuts
+// both search trees far harder than the separate tables alone. It also fixes
+// the opposite-face move pruning: the opposite face is (f + 3) % 6, not
+// f ^ 3, which had wrongly discarded real solutions (R after F) in v1.
+// Practice score 670,078 in v2 (baseline 564,967; v1 572,238); v2 hunts
+// shorter answers with the same deterministic node-count budget. v2 moves on
+// the practice set: 16, 20, 19, 20, 19, 20, 20, 19, 20, 20 (average 19.3).
 //
 // Determinism: the search budget is a fixed NODE count per attempt, never the
 // wall clock (no Date, no performance.now, no Math.random anywhere), the move
@@ -273,6 +277,10 @@ let twistPrun;
 let flipPrun;
 let slicePrun;
 let twistFlipPrun; // combined (twist, flip) pruning table: 2187 x 2048
+let twistSlicePrun; // combined (twist, slice): 2187 x 495
+let flipSlicePrun; // combined (flip, slice): 2048 x 495
+let cornerSlicePrun; // combined (corner, E-slice) for phase 2: 40320 x 24
+let edgeSlicePrun; // combined (edge, E-slice) for phase 2: 40320 x 24
 let cornerPrun;
 let edgePrun;
 let slice2Prun;
@@ -296,6 +304,28 @@ function buildPrun(size, nMoves, moveTable) {
       }
     }
     frontier = next;
+  }
+  return prun;
+}
+
+// BFS pruning table over a pair of coordinates (a, b): index a * sizeB + b.
+// moveA / moveB are the coordinate move tables (nMoves each). The value at
+// an index is the exact distance to (a = 0 AND b = 0) in the pair space.
+function buildPairPrun(sizeA, sizeB, nMoves, moveA, moveB) {
+  const size = sizeA * sizeB;
+  const prun = new Int8Array(size).fill(-1);
+  const q = new Uint32Array(size);
+  let qh = 0, qt = 0;
+  prun[0] = 0; q[qt++] = 0;
+  while (qh < qt) {
+    const idx = q[qh++];
+    const a = (idx / sizeB) | 0, b = idx % sizeB;
+    const d = prun[idx] + 1;
+    const ab = a * nMoves, bb = b * nMoves;
+    for (let m = 0; m < nMoves; m++) {
+      const nidx = moveA[ab + m] * sizeB + moveB[bb + m];
+      if (prun[nidx] === -1) { prun[nidx] = d; q[qt++] = nidx; }
+    }
   }
   return prun;
 }
@@ -404,6 +434,16 @@ function buildTables() {
   cornerPrun = buildPrun(40320, 10, cornerMove);
   edgePrun = buildPrun(40320, 10, edgeMove);
   slice2Prun = buildPrun(24, 10, slice2Move);
+  // Pairwise phase-1 tables: exact distance to (twist = 0 AND slice = 0) and
+  // to (flip = 0 AND slice = 0). Together with (twist, flip) they bound the
+  // phase-1 distance from three sides and cut the phase-1 tree far harder
+  // than any single pair alone.
+  twistSlicePrun = buildPairPrun(2187, 495, 18, twistMove, sliceMove);
+  flipSlicePrun = buildPairPrun(2048, 495, 18, flipMove, sliceMove);
+  // Pairwise phase-2 tables: exact distance to (corner = 0 AND slice = 0)
+  // and to (edge = 0 AND slice = 0) inside G1.
+  cornerSlicePrun = buildPairPrun(40320, 24, 10, cornerMove, slice2Move);
+  edgeSlicePrun = buildPairPrun(40320, 24, 10, edgeMove, slice2Move);
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +453,10 @@ function buildTables() {
 const ABORT = Symbol('abort');
 let nodes = 0;
 let nodeLimit = 0;
-const MAX_P1 = 12; // phase-1 depth cap (every cube reaches G1 within 12 moves)
+const MAX_P1 = 13; // phase-1 depth cap. Every cube reaches G1 within 12 moves,
+// but the SHORTEST solutions often decompose with a 13-move phase-1 prefix
+// (a longer prefix can reach a G1 state with a much shorter phase-2 tail),
+// so the search explores d1 up to 13 as well, within the node budget.
 const OUT = new Int8Array(32);
 let solLen = 0;
 
@@ -432,13 +475,21 @@ function dfs2(cp, ep, sp, depthLeft, prevFace, outLen) {
     return true;
   }
   if (depthLeft === 0) return false;
-  const h = Math.max(cornerPrun[cp], edgePrun[ep], slice2Prun[sp]);
+  const h = h2(cp, ep, sp);
   if (h > depthLeft) return false;
   for (let pi = 0; pi < 10; pi++) {
     const m = P2MOVES[pi];
     const f = (m / 3) | 0;
     if (f === prevFace) continue;
-    if (prevFace >= 0 && f === (prevFace ^ 3) && f < prevFace) continue;
+    // Opposite faces commute, so allow each opposite pair in one order only
+    // (the smaller face first). The opposite face is (f + 3) % 6 — NOT f ^ 3:
+    // XOR-3 wrongly pairs R<->F (which do NOT commute) and misses R<->L and
+    // F<->B, so it pruned real solutions (R after F) and wasted nodes on
+    // duplicate L/R and F/B orders.
+    if (prevFace >= 0) {
+      const opp = prevFace >= 3 ? prevFace - 3 : prevFace + 3;
+      if (f === opp && f < prevFace) continue;
+    }
     OUT[outLen] = m;
     if (dfs2(cornerMove[cp * 10 + pi], edgeMove[ep * 10 + pi],
       slice2Move[sp * 10 + pi], depthLeft - 1, f, outLen + 1)) return true;
@@ -446,42 +497,77 @@ function dfs2(cp, ep, sp, depthLeft, prevFace, outLen) {
   return false;
 }
 
-// Phase-1 lower bound: exact (twist, flip) distance, combined with the
-// slice distance. Far stronger than max(twist, flip, slice) alone.
+// Phase-1 lower bound: the max of the three pairwise exact distances.
+// Each pair table is exact for its two coordinates, so their max is a much
+// tighter bound than any one pair (or the three single tables) alone. The
+// single slice table is subsumed: each pair distance already dominates it.
 function h1(tw, fl, sl) {
-  const a = twistFlipPrun[(tw << 11) | fl];
-  const b = slicePrun[sl];
-  return a > b ? a : b;
+  let h = twistFlipPrun[(tw << 11) | fl];
+  const ts = twistSlicePrun[tw * 495 + sl];
+  if (ts > h) h = ts;
+  const fs = flipSlicePrun[fl * 495 + sl];
+  if (fs > h) h = fs;
+  return h;
+}
+
+// Phase-2 lower bound: max of the three single tables and the two pairwise
+// (corner, slice) / (edge, slice) exact distances inside G1.
+function h2(cp, ep, sp) {
+  let h = cornerPrun[cp];
+  if (edgePrun[ep] > h) h = edgePrun[ep];
+  if (slice2Prun[sp] > h) h = slice2Prun[sp];
+  const cs = cornerSlicePrun[cp * 24 + sp];
+  if (cs > h) h = cs;
+  const es = edgeSlicePrun[ep * 24 + sp];
+  if (es > h) h = es;
+  return h;
 }
 
 // Phase-2 IDA*: try increasing depths from the lower bound, so the search
 // is tight at every step instead of wandering a loose depth limit.
 function tryPhase2(cp, ep, sp, maxDepth, prevFace, outLen) {
-  const lb2 = Math.max(cornerPrun[cp], edgePrun[ep], slice2Prun[sp]);
+  const lb2 = h2(cp, ep, sp);
   for (let d = lb2; d <= maxDepth; d++) {
     if (dfs2(cp, ep, sp, d, prevFace, outLen)) return true;
   }
   return false;
 }
 
-function dfs1(level, tw, fl, sl, d1Left, totalLen, prevFace, outLen) {
+// Best solution found so far for the cube being solved (move indices) and
+// its length. The search only accepts strictly shorter solutions, so bestLen
+// only ever shrinks and prunes the search harder as it does.
+let bestMoves = null;
+let bestLen = 23;
+
+function dfs1(level, tw, fl, sl, d1Left, prevFace, outLen) {
   // Tight phase-1 IDA*: d1Left is the remaining PHASE-1 depth (not the
   // total), so the h1 prune bites from the very first level. A loose total
   // limit here made the search wander ~5M nodes for only ~200 G1 states.
   if (++nodes > nodeLimit) throw ABORT;
+  const h = h1(tw, fl, sl);
+  if (h > d1Left) return false;
+  // No solution through this node can beat the current best: the total is
+  // at least level + (moves still needed to reach G1) + 0.
+  if (level + h >= bestLen) return false;
   if (tw === 0 && fl === 0 && sl === 0) {
-    // In G1: derive phase-2 coordinates from the level state and try phase 2.
+    // In G1: derive phase-2 coordinates from the level state and try phase 2,
+    // capped by the best solution so far. A success records the new best and
+    // the search continues for an even shorter one.
     const cp = LV_CP[level];
     const ep = LV_EP[level];
     const cIdx = permIndexOf([cp[0], cp[1], cp[2], cp[3], cp[4], cp[5], cp[6], cp[7]]);
     const eIdx = permIndexOf([ep[0], ep[1], ep[2], ep[3], ep[4], ep[5], ep[6], ep[7]]);
     const sIdx = permIndexOf([ep[8] - 8, ep[9] - 8, ep[10] - 8, ep[11] - 8]);
-    if (tryPhase2(cIdx, eIdx, sIdx, totalLen - level, prevFace, outLen)) return true;
+    if (level + h2(cIdx, eIdx, sIdx) < bestLen) {
+      if (tryPhase2(cIdx, eIdx, sIdx, bestLen - 1 - level, prevFace, outLen)) {
+        bestMoves = [];
+        for (let i = 0; i < solLen; i++) bestMoves.push(OUT[i]);
+        bestLen = solLen;
+      }
+    }
     if (d1Left === 0) return false;
-    // Phase 2 failed here; a longer phase-1 prefix may reach another G1 state.
+    // Phase 2 done here; a longer phase-1 prefix may reach another G1 state.
   }
-  if (d1Left === 0) return false;
-  if (h1(tw, fl, sl) > d1Left) return false;
   const cp0 = LV_CP[level];
   const ep0 = LV_EP[level];
   const cp1 = LV_CP[level + 1];
@@ -489,74 +575,72 @@ function dfs1(level, tw, fl, sl, d1Left, totalLen, prevFace, outLen) {
   for (let m = 0; m < 18; m++) {
     const f = (m / 3) | 0;
     if (f === prevFace) continue;
-    if (prevFace >= 0 && f === (prevFace ^ 3) && f < prevFace) continue;
+    // Opposite faces commute: one order only, smaller face first. Opposite
+    // face is (f + 3) % 6, not f ^ 3 (see dfs2).
+    if (prevFace >= 0) {
+      const opp = prevFace >= 3 ? prevFace - 3 : prevFace + 3;
+      if (f === opp && f < prevFace) continue;
+    }
     const cbase = m * 8;
     const ebase = m * 12;
     for (let i = 0; i < 8; i++) cp1[i] = cp0[CP18[cbase + i]];
     for (let i = 0; i < 12; i++) ep1[i] = ep0[EP18[ebase + i]];
     OUT[outLen] = m;
-    if (dfs1(level + 1, twistMove[tw * 18 + m], flipMove[fl * 18 + m],
-      sliceMove[sl * 18 + m], d1Left - 1, totalLen, f, outLen + 1)) return true;
+    dfs1(level + 1, twistMove[tw * 18 + m], flipMove[fl * 18 + m],
+      sliceMove[sl * 18 + m], d1Left - 1, f, outLen + 1);
   }
   return false;
 }
 
-// Search for a solution of total length at most maxLen. Iterates phase-1
-// depth only (d1): for each d1 the phase-1 tree is explored once, trying
-// phase 2 at every G1 node with the remaining budget. The first solution
-// found is returned. (Iterating total length as well re-explored the huge
-// d1=11-12 trees for every length and burned the whole budget.)
-function searchTotal(cubie, maxLen) {
+// Best-tracking search for solutions of at most `cap` moves. Iterates
+// phase-1 depth only (d1): for each d1 the phase-1 tree is explored once,
+// trying phase 2 at every G1 node with the remaining budget. Unlike v1,
+// the first solution found is NOT returned — the search keeps going for a
+// shorter one until the phase-1 trees are exhausted or the node budget runs
+// out, and returns the shortest found. (Iterating total length as well
+// re-explored the huge d1=11-12 trees for every length and burned the
+// whole budget.)
+function searchBest(cubie, cap, budget) {
   for (let i = 0; i < 8; i++) LV_CP[0][i] = cubie.cp[i];
   for (let i = 0; i < 12; i++) LV_EP[0][i] = cubie.ep[i];
   nodes = 0;
+  nodeLimit = budget;
   solLen = 0;
+  bestMoves = null;
+  bestLen = cap + 1;
   const tw = twistOf(cubie.co);
   const fl = flipOf(cubie.eo);
   const sl = sliceOf(cubie.ep);
   const lb1 = h1(tw, fl, sl);
-  for (let d1 = lb1; d1 <= MAX_P1; d1++) {
-    if (dfs1(0, tw, fl, sl, d1, maxLen, -1, 0)) {
-      const out = [];
-      for (let i = 0; i < solLen; i++) out.push(OUT[i]);
-      return out;
-    }
-  }
-  return null;
-}
-
-// Node budgets (deterministic). A 22-move cap is cheap and reliable: with a
-// tighter cap the search burns its budget hunting G1 states whose phase-2
-// distance barely fits, while 22 moves is found in at most ~15M nodes.
-// 20M nodes/cube is ~1.5 s at ~13M nodes/s, so 10 cubes stay well under 60 s.
-const TOTAL_NODES = 20000000;
-const FALLBACK_NODES = 3000000;
-
-function solveCube(cubie) {
-  // searchTotal already iterates total length upward and returns the
-  // shortest solution it can find within the node budget.
-  let best = null;
-  nodeLimit = TOTAL_NODES;
   try {
-    best = searchTotal(cubie, 22);
+    for (let d1 = lb1; d1 <= MAX_P1; d1++) {
+      dfs1(0, tw, fl, sl, d1, -1, 0);
+    }
   } catch (e) {
     if (e !== ABORT) throw e;
   }
+  return bestMoves;
+}
+
+// Node budgets (deterministic). The best-tracking search uses the full budget
+// hunting shorter solutions. Measured on the practice set: 15M nodes/cube
+// scores 666,433; 20M, 25M and 30M all score 670,078; 40M scores 675,609
+// but takes 47 s. 25M is the sweet spot — full practice score in ~29 s
+// total, about 2x headroom under the 60 s wall even on a slower container.
+const TOTAL_NODES = 25000000;
+const FALLBACK_NODES = 5000000;
+
+function solveCube(cubie) {
+  // Best-tracking search with a 22-move cap: returns the shortest solution
+  // found within the node budget (or null if the budget ran out first).
+  let best = searchBest(cubie, 22, TOTAL_NODES);
   if (!best) {
-    nodeLimit = FALLBACK_NODES;
-    try {
-      best = searchTotal(cubie, 24);
-    } catch (e) {
-      if (e !== ABORT) throw e;
-    }
+    // Fallback: a looser cap, then looser still. A valid answer file is
+    // better than a crash, even if it scores less.
+    best = searchBest(cubie, 24, FALLBACK_NODES);
   }
   if (!best) {
-    nodeLimit = 10000000;
-    try {
-      best = searchTotal(cubie, 26);
-    } catch (e) {
-      if (e !== ABORT) throw e;
-    }
+    best = searchBest(cubie, 26, FALLBACK_NODES);
   }
   // Last resort: a valid (if scoreless) answer file is better than a crash.
   return best || [];
